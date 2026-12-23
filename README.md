@@ -17,6 +17,10 @@ npm run dev
 
 Open `http://localhost:3000`. Without Supabase variables, development uses `.data/cms.json` and seeds it with the existing shows, services, packages, articles, contact details, taglines, and stream URL.
 
+## Postgres database (cPanel hosting)
+
+Set `DATABASE_URL` (for example `postgres://user:password@localhost:5432/dbname`) to store the CMS document in a Postgres table `cms_state`. The table is created on first use, and `DATABASE_URL` takes priority over the Supabase settings. On WeUsiFix cPanel the settings live in `~/config/fusecms.env`, which the Passenger startup file loads.
+
 ## Supabase database
 
 The CMS uses Supabase in production. It stores the CMS document in the `public.cms_state` table as JSONB; the API talks to Supabase server-side, so the secret key is never sent to a browser or the radio website. Supabase secret keys are sent in the `apikey` header only; a legacy service role JWT is also supported.

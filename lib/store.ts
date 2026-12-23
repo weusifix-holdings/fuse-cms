@@ -17,6 +17,9 @@ const dbPath = path.join(process.cwd(), ".data", "cms.json");
 const supabaseUrl = () => process.env.SUPABASE_URL?.replace(/\/$/, "");
 const supabaseKey = () => process.env.SUPABASE_SECRET_KEY || process.env.SUPABASE_SERVICE_ROLE_KEY;
 const usesSupabase = () => Boolean(supabaseUrl() && supabaseKey());
+// Postgres (for example on cPanel hosting) is used when DATABASE_URL is set; it takes priority over Supabase.
+const usesPostgres = () => Boolean(process.env.DATABASE_URL);
+const STORAGE_HELP = "Persistent storage is not configured. Set DATABASE_URL, or SUPABASE_URL and SUPABASE_SECRET_KEY.";
 const streamUrl = "https://s1.free-shoutcast.com/stream/18422/;stream.mp3?37a74b";
 const seed: Database = {
   shows: [
@@ -91,7 +94,31 @@ async function supabaseRequest(pathname: string, init: RequestInit = {}) {
   return response;
 }
 
+type PgPool = { query: (text: string, values?: unknown[]) => Promise<{ rows: Array<Record<string, unknown>> }> };
+let pgPool: Promise<PgPool> | undefined;
+function postgres(): Promise<PgPool> {
+  pgPool ??= (async () => {
+    const { Pool } = await import("pg");
+    const pool = new Pool({ connectionString: process.env.DATABASE_URL, max: 4, connectionTimeoutMillis: 8000 });
+    await pool.query(`create table if not exists cms_state (
+      id text primary key,
+      payload jsonb not null,
+      updated_at timestamptz not null default now(),
+      constraint cms_state_primary_row check (id = 'primary')
+    )`);
+    return pool as unknown as PgPool;
+  })().catch((error) => { pgPool = undefined; throw error; });
+  return pgPool;
+}
+
 export async function readDb(): Promise<Database> {
+  if (usesPostgres()) {
+    const { rows } = await (await postgres()).query("select payload from cms_state where id = 'primary'");
+    if (rows[0]?.payload) return withSeed(rows[0].payload as Partial<Database>);
+    const initial = withSeed();
+    await writeDb(initial);
+    return initial;
+  }
   if (usesSupabase()) {
     const response = await supabaseRequest("cms_state?select=payload&id=eq.primary&limit=1");
     const rows = await response.json() as Array<{ payload?: Partial<Database> }>;
@@ -100,7 +127,7 @@ export async function readDb(): Promise<Database> {
     await writeDb(initial);
     return initial;
   }
-  if (process.env.NODE_ENV === "production") throw new Error("Persistent storage is not configured. Set SUPABASE_URL and SUPABASE_SECRET_KEY.");
+  if (process.env.NODE_ENV === "production") throw new Error(STORAGE_HELP);
   try {
     const stored = JSON.parse(await readFile(dbPath, "utf8")) as Partial<Database>;
     return withSeed(stored);
@@ -114,6 +141,13 @@ export async function readDb(): Promise<Database> {
 }
 
 export async function writeDb(db: Database) {
+  if (usesPostgres()) {
+    await (await postgres()).query(
+      "insert into cms_state (id, payload, updated_at) values ('primary', $1::jsonb, now()) on conflict (id) do update set payload = excluded.payload, updated_at = now()",
+      [JSON.stringify(db)],
+    );
+    return;
+  }
   if (usesSupabase()) {
     await supabaseRequest("cms_state?on_conflict=id", {
       method: "POST",
@@ -122,7 +156,7 @@ export async function writeDb(db: Database) {
     });
     return;
   }
-  if (process.env.NODE_ENV === "production") throw new Error("Persistent storage is not configured. Set SUPABASE_URL and SUPABASE_SECRET_KEY.");
+  if (process.env.NODE_ENV === "production") throw new Error(STORAGE_HELP);
   await mkdir(path.dirname(dbPath), { recursive: true });
   const temp = `${dbPath}.${randomUUID()}.tmp`;
   await writeFile(temp, JSON.stringify(db, null, 2), { mode: 0o600 });
